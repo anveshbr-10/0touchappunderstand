@@ -1,9 +1,9 @@
-# perceiver.py
-requests>=2.31
-
-# synthesizer.py
+# privacy.py, synthesizer.py
 pillow>=10.0
 scikit-learn>=1.3
 numpy>=1.24
 
-# report.py uses only the standard library
+# report.py / build_viewer.py / run_pipeline.py use only the standard library
+
+# OPTIONAL -- only for `--backend gemini` (cloud):
+#   pip install google-generativeai>=0.8

@@ -129,7 +129,7 @@ def main():
     if not pack_file.exists():
         raise SystemExit(f"Pack file not found: {pack_file}. Run synthesizer.py first.")
 
-    pack = json.loads(pack_file.read_text())
+    pack = json.loads(pack_file.read_text(encoding="utf-8"))
     screens = pack.get("screens", [])
     journeys = pack.get("journeys", [])
     design = pack.get("design", {})

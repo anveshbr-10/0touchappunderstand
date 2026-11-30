@@ -1,0 +1,36 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(adb uninstall *)", "Bash(adb * uninstall *)",
+      "Bash(adb shell pm uninstall *)", "Bash(adb * shell pm uninstall *)",
+      "Bash(adb shell pm clear *)", "Bash(adb * shell pm clear *)",
+      "Bash(adb shell rm *)", "Bash(adb * shell rm *)",
+      "Bash(adb reboot*)", "Bash(adb * reboot*)", "Bash(adb shell reboot*)",
+      "Bash(adb shell settings put *)", "Bash(adb * shell settings put *)",
+      "Bash(adb shell wipe*)", "Bash(adb shell recovery*)",
+      "Bash(adb root*)", "Bash(adb * root*)", "Bash(adb disable-verity*)",
+      "Bash(adb backup*)", "Bash(adb restore*)", "Bash(adb sideload*)",
+      "Bash(fastboot *)",
+      "Bash(git push --force*)", "Bash(git push -f*)",
+      "PowerShell(adb uninstall *)", "PowerShell(adb * uninstall *)",
+      "PowerShell(adb shell pm uninstall *)", "PowerShell(adb shell pm clear *)",
+      "PowerShell(adb shell rm *)", "PowerShell(adb * shell rm *)",
+      "PowerShell(adb reboot*)", "PowerShell(adb shell settings put *)",
+      "PowerShell(adb root*)", "PowerShell(adb backup*)", "PowerShell(adb restore*)",
+      "PowerShell(fastboot *)",
+      "PowerShell(git push --force*)", "PowerShell(git push -f*)",
+      "Read(./.env)", "Read(./.env.*)"
+    ],
+    "ask": [
+      "Bash(adb *)", "PowerShell(adb *)",
+      "Bash(*gradlew* connectedAndroidTest*)", "PowerShell(*gradlew* connectedAndroidTest*)",
+      "Bash(*gradlew* install*)", "PowerShell(*gradlew* install*)",
+      "Bash(*run_pipeline.sh*)", "PowerShell(*run_pipeline.sh*)",
+      "Bash(*perceiver.py*)", "PowerShell(*perceiver.py*)",
+      "Bash(git reset --hard*)", "PowerShell(git reset --hard*)",
+      "Bash(git clean*)", "PowerShell(git clean*)",
+      "Bash(git push*)", "PowerShell(git push*)",
+      "Bash(rm -rf *)", "PowerShell(Remove-Item * -Recurse*)"
+    ]
+  }
+}

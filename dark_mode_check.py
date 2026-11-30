@@ -11,29 +11,12 @@ own: dark-mode support can only be observed by literally re-running the
 exploration with the device's UI mode toggled, which is a second on-device
 capture, not something derivable from a single raw dump.
 
-Typical flow:
-    adb shell cmd uimode night no
-    ./gradlew connectedAndroidTest \
-        -Pandroid.testInstrumentationRunnerArguments.raw_subdir=light
-    adb pull /sdcard/knowledge_pack/raw_light knowledge_pack/raw_light
-    python perceiver.py   --raw-dir knowledge_pack/raw_light --out-dir knowledge_pack/perceived_light
-    python synthesizer.py --perceived-dir knowledge_pack/perceived_light \
-                           --raw-dir knowledge_pack/raw_light \
-                           --out-file knowledge_pack/app_knowledge_pack_light.json
-
-    adb shell cmd uimode night yes
-    ./gradlew connectedAndroidTest \
-        -Pandroid.testInstrumentationRunnerArguments.raw_subdir=dark
-    adb pull /sdcard/knowledge_pack/raw_dark knowledge_pack/raw_dark
-    python perceiver.py   --raw-dir knowledge_pack/raw_dark --out-dir knowledge_pack/perceived_dark
-    python synthesizer.py --perceived-dir knowledge_pack/perceived_dark \
-                           --raw-dir knowledge_pack/raw_dark \
-                           --out-file knowledge_pack/app_knowledge_pack_dark.json
-
-    python dark_mode_check.py \
-        --light-pack knowledge_pack/app_knowledge_pack_light.json \
-        --dark-pack  knowledge_pack/app_knowledge_pack_dark.json \
-        --out-file   knowledge_pack/app_knowledge_pack.json
+Typical flow (the capture step restores the phone's original dark-mode setting
+automatically, even if a pass fails):
+    python run_pipeline.py darkmode --target <package>
+    python run_pipeline.py process knowledge_pack/runs/<ts>-light --upload
+    python run_pipeline.py process knowledge_pack/runs/<ts>-dark  --upload
+    python dark_mode_check.py         --light-pack knowledge_pack/runs/<ts>-light/app_knowledge_pack.json         --dark-pack  knowledge_pack/runs/<ts>-dark/app_knowledge_pack.json         --out-file   knowledge_pack/runs/<ts>-light/app_knowledge_pack_with_dark.json
 
 The light-mode pack is treated as the primary pack (its screens/journeys
 win); only design.supports_dark_mode and design.colors_dark are added.
@@ -70,8 +53,8 @@ def main():
     parser.add_argument("--out-file", default="knowledge_pack/app_knowledge_pack.json")
     args = parser.parse_args()
 
-    light = json.loads(Path(args.light_pack).read_text())
-    dark = json.loads(Path(args.dark_pack).read_text())
+    light = json.loads(Path(args.light_pack).read_text(encoding="utf-8"))
+    dark = json.loads(Path(args.dark_pack).read_text(encoding="utf-8"))
 
     light_colors = light.get("design", {}).get("colors", [])
     dark_colors = dark.get("design", {}).get("colors", [])
@@ -95,7 +78,7 @@ def main():
 
     out_file = Path(args.out_file)
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(json.dumps(light, indent=2))
+    out_file.write_text(json.dumps(light, indent=2), encoding="utf-8")
     print(f"Wrote {out_file}")
 
 

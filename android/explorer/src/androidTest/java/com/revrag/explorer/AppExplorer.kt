@@ -1,34 +1,46 @@
 /**
  * AppExplorer.kt
  *
- * Autonomous exploration loop for the RevRag "Zero-Touch App Understanding" challenge.
+ * Autonomous exploration loop for the "Zero-Touch App Understanding" pipeline.
  * Runs as an Android Instrumented Test (androidx.test.uiautomator).
  *
- * What it does per step, in priority order:
- *  1. Dumps the accessibility tree of the current screen.
- *  2. Computes a STRUCTURAL hash of that screen (ignores pixel coordinates/screenshot
- *     content, so the same logical screen hashes the same way on repeat scans).
- *  3. Takes a screenshot and saves (screenshot, tree XML, hash, elements) to disk.
- *  4. If there's an unfilled text field on screen (login/OTP/KYC style forms), fills it
- *     with test data inferred from the field's hint (see [testDataByHint]) so the DFS
- *     can get past auth gates instead of stalling on them.
- *  5. Otherwise picks the next unvisited clickable element on this screen to tap.
- *  6. Otherwise, if the screen hasn't been scrolled yet, swipes down once to reveal any
- *     off-screen content (lists/feeds/long forms) before giving up on this screen.
- *  7. Otherwise backs out if every element here has already been tried/filled/scrolled,
- *     or we look "stuck".
+ * SAFETY MODEL (this may run on a personal phone -- see SAFETY.md):
+ *  - Target lock: only the single [targetPackage] is ever captured or touched. Screens from
+ *    any other app (notifications, dialer, launcher, permission dialogs...) are NEVER
+ *    screenshotted; we press back / relaunch the target, and abort if we can't get back.
+ *  - Sensitive targets refused: banking/payments/messaging/mail/social/photos/settings-style
+ *    packages are rejected up front unless `-e i_accept_sensitive_target yes` is passed.
+ *  - Dangerous-action denylist: elements whose label/description/id look like pay, send,
+ *    delete, logout, call, post, share, subscribe, ... are never tapped (logged instead).
+ *  - Budgets: max steps AND max wall-clock minutes, so a run always ends.
+ *  - Storage: output goes ONLY to this app's private external dir
+ *    (/sdcard/Android/data/com.revrag.explorer/files/knowledge_pack/...), which the gallery
+ *    does not index and which is deleted automatically when the explorer is uninstalled.
+ *    Nothing is written anywhere else on the phone.
+ *  - Observe mode (`-e mode observe`): no taps, no typing, no scrolling, no back presses.
+ *    You navigate by hand; it just captures each new screen of the target app.
  *
- * Pass -e raw_subdir <name> as an instrumentation argument to write this run under
- * knowledge_pack/raw/<name> instead of knowledge_pack/raw directly -- used to run a
- * light-mode pass and a dark-mode pass into separate folders (see dark_mode_check.py).
+ * Explore mode, per step in priority order:
+ *  1. Verify the target app is in the foreground (else recover; never capture).
+ *  2. Dump accessibility tree, compute STRUCTURAL hash, save screenshot + tree.
+ *  3. Fill any unfilled text field with FAKE test data (login/OTP/KYC gates).
+ *  4. Tap the next untried, non-dangerous clickable element.
+ *  5. Scroll once for off-screen content.
+ *  6. Back out.
  *
- * Run with: ./gradlew connectedAndroidTest (targeting the app-under-test's package)
+ * Instrumentation args (gradle: -Pandroid.testInstrumentationRunnerArguments.<name>=<value>):
+ *   target_package   app to explore (default org.wikipedia.alpha)
+ *   mode             explore | observe (default explore)
+ *   max_steps        default 100
+ *   max_minutes      default 10
+ *   raw_subdir       write under knowledge_pack/raw_<name> (light/dark passes)
+ *   i_accept_sensitive_target  "yes" to override the sensitive-package refusal
  */
 
 package com.revrag.explorer
 
 import android.graphics.Rect
-import android.os.Environment
+import android.util.Log
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
@@ -36,21 +48,24 @@ import androidx.test.uiautomator.UiObject2
 import org.junit.Test
 import java.io.File
 import java.security.MessageDigest
-import java.util.LinkedList
 
 data class ElementInfo(
     val resourceId: String?,
     val text: String?,
+    val contentDesc: String?,
     val className: String?,
+    val packageName: String?,
     val clickable: Boolean,
     val focusable: Boolean,
     val isPassword: Boolean,
     val bounds: Rect
 ) {
-    /** Heuristic: editable text inputs are focusable and look like an EditText,
-     *  regardless of whether they also happen to be clickable. */
+    /** Heuristic: editable text inputs are focusable and look like an EditText. */
     val isEditableField: Boolean
         get() = focusable && (className?.contains("EditText", ignoreCase = true) == true)
+
+    val label: String
+        get() = text ?: contentDesc ?: resourceId?.substringAfterLast('/') ?: className ?: "unlabeled element"
 }
 
 data class ScreenState(
@@ -61,142 +76,200 @@ data class ScreenState(
 
 class AppExplorer {
 
+    companion object {
+        private const val TAG = "AppExplorer"
+
+        /** Substrings that mark a package as too sensitive to drive automatically. */
+        val SENSITIVE_PACKAGE_HINTS = listOf(
+            "bank", "pay", "upi", "wallet", "finance", "money", "trade", "trading", "invest",
+            "crypto", "loan", "insur", "whatsapp", "telegram", "signal", "messag", "mms", "sms",
+            "dialer", "contacts", "mail", "outlook", "photos", "gallery", "camera", "settings",
+            "instagram", "facebook", "twitter", "snapchat", "linkedin", "phonepe", "paytm",
+            "amazon", "flipkart", "authenticator", "vault", "password", "keep", "drive",
+            "android.vending", "com.google.android.gm", "packageinstaller", "permissioncontroller"
+        )
+
+        /** Element labels/ids matching this are never tapped. Word-ish boundaries so e.g.
+         *  "payment history" is blocked but "display" is not. */
+        val DANGEROUS_ACTION = Regex(
+            """(?i)(^|[^a-z])(pay|payment|buy|purchase|checkout|place[ _]?order|order[ _]?now|""" +
+            """send|transfer|withdraw|deposit|donate|delete|remove|erase|clear|wipe|discard|""" +
+            """reset|log[ _]?out|sign[ _]?out|deactivate|close[ _]?account|uninstall|""" +
+            """call|dial|sms|post|publish|tweet|share|invite|subscribe|upgrade|renew|""" +
+            """report|block|unfollow|unsubscribe|accept|allow|grant|install|download|""" +
+            """confirm|approve|authori[sz]e|book|reserve|rate|review)([^a-z]|$)"""
+        )
+    }
+
     private val device: UiDevice =
         UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
-    
-    private val targetPackage: String = "org.wikipedia.alpha"
+    private val args = InstrumentationRegistry.getArguments()
 
-    // Optional instrumentation arg (-e raw_subdir <name>) so a light-mode pass and a
-    // dark-mode pass can be written to separate folders instead of overwriting each other.
-    private val rawSubdir: String? =
-        InstrumentationRegistry.getArguments().getString("raw_subdir")
+    private val targetPackage: String = args.getString("target_package")?.trim()?.ifBlank { null }
+        ?: "org.wikipedia.alpha"
+    private val observeMode: Boolean = args.getString("mode")?.trim()?.lowercase() == "observe"
+    private val maxSteps: Int = args.getString("max_steps")?.toIntOrNull() ?: 100
+    private val maxMillis: Long = (args.getString("max_minutes")?.toLongOrNull() ?: 10L) * 60_000L
+    private val acceptSensitive: Boolean = args.getString("i_accept_sensitive_target") == "yes"
+    private val rawSubdir: String? = args.getString("raw_subdir")
 
-    // Where every dump gets written for the Perceiver/Synthesizer step to pick up later.
-    private val outDir: File = File(
-    InstrumentationRegistry.getInstrumentation()
-        .targetContext
-        .cacheDir,
-    if (rawSubdir.isNullOrBlank()) "knowledge_pack/raw" else "knowledge_pack/raw_$rawSubdir"
-).apply { mkdirs() }
+    /** App-private external dir: not indexed by gallery, removed on uninstall, adb-pullable. */
+    private val outDir: File = run {
+        val base = InstrumentationRegistry.getInstrumentation().targetContext.getExternalFilesDir(null)
+            ?: error("External files dir unavailable")
+        val dir = File(base, if (rawSubdir.isNullOrBlank()) "knowledge_pack/raw" else "knowledge_pack/raw_$rawSubdir")
+        dir.deleteRecursively()          // our own sandbox only -- fresh run each time
+        dir.mkdirs()
+        File(base, "knowledge_pack/.nomedia").apply { parentFile?.mkdirs(); createNewFile() }
+        dir
+    }
 
     private val visitedHashes = HashSet<String>()
-    // Per-screen: which element indices (by a stable key) have already been tapped.
     private val triedElementsByScreen = HashMap<String, MutableSet<String>>()
-    // Per-screen: which editable fields (by the same stable key) have already been filled.
     private val filledFieldsByScreen = HashMap<String, MutableSet<String>>()
-    // Per-screen: whether we've already tried scrolling for more content.
     private val scrolledScreens = HashSet<String>()
 
-    // Test data used to get past login/OTP/KYC-style gates during autonomous exploration.
-    // Keyed by a lowercase substring matched against the field's resource-id/text/class --
-    // extend this map for whatever the target app's fields are actually called.
+    /** FAKE test data only -- never put real credentials/phone numbers here. */
     private val testDataByHint: List<Pair<String, String>> = listOf(
         "otp" to "123456",
         "pin" to "123456",
         "password" to "Test@1234",
         "confirm" to "Test@1234",
-        "email" to "revrag.tester@example.com",
+        "email" to "tester@example.com",
         "phone" to "9999999999",
         "mobile" to "9999999999",
-        "username" to "revrag_tester",
-        "name" to "Rev Rag Tester"
+        "username" to "test_user",
+        "search" to "test",
+        "name" to "Test User"
     )
     private val fallbackTestValue = "Test123"
 
-    // Records {from_hash, element_key, element_label, to_hash} for every tap, so the
-    // Synthesizer can reconstruct journeys (a graph of screens) after the fact.
     private val transitionsFile = File(outDir, "transitions.jsonl")
+    private val safetyLogFile = File(outDir, "safety_log.jsonl")
 
-    private val maxSteps = 100          // hard budget so exploration always terminates
-    private val stuckLimit = 3          // same hash this many times in a row -> back out
+    private val stuckLimit = 3
+    private val offTargetLimit = 3
     private var consecutiveRepeats = 0
+    private var consecutiveOffTarget = 0
     private var lastHash: String? = null
     private var stepCount = 0
+    private val startedAt = System.currentTimeMillis()
 
-    // Set right after a tap/back-press, then flushed once we see the resulting screen.
-    private var pendingTransition: Triple<String, String, String>? = null // from_hash, element_key, element_label
+    private var pendingTransition: Triple<String, String, String>? = null
 
     @Test
     fun explore() {
-        // Simple DFS-with-backtrack: at each screen, try the first untried clickable
-        // element; if none remain, press back and continue from the parent screen.
+        assertTargetAllowed()
+        writeRunInfo()
+        launchTarget()
+        if (observeMode) observeLoop() else exploreLoop()
+        logSafety("run_end", "steps=$stepCount screens=${visitedHashes.size}")
+        Log.i(TAG, "Done: $stepCount steps, ${visitedHashes.size} unique screens -> ${outDir.absolutePath}")
+    }
 
-        val launchIntent = InstrumentationRegistry.getInstrumentation()
-            .context.packageManager.getLaunchIntentForPackage(targetPackage)
-        if (launchIntent != null) {
-            launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            InstrumentationRegistry.getInstrumentation().context.startActivity(launchIntent)
-            device.waitForIdle()
-            Thread.sleep(3000)
-        } else {
-            device.executeShellCommand("monkey -p $targetPackage -c android.intent.category.LAUNCHER 1")
-            device.waitForIdle()
-            Thread.sleep(3000)
+    // ---------- safety gates ----------
+
+    private fun assertTargetAllowed() {
+        val pkg = targetPackage.lowercase()
+        val hit = SENSITIVE_PACKAGE_HINTS.firstOrNull { it in pkg }
+        if (hit != null && !acceptSensitive) {
+            throw IllegalStateException(
+                "Refusing to explore '$targetPackage' (matches sensitive hint '$hit'). " +
+                "Use a demo app or test account; override only with -e i_accept_sensitive_target yes."
+            )
         }
+        if (hit != null) logSafety("sensitive_override", "target=$targetPackage hint=$hit")
+    }
 
-        while (stepCount < maxSteps) {
+    private fun budgetLeft(): Boolean =
+        stepCount < maxSteps && System.currentTimeMillis() - startedAt < maxMillis
+
+    /** True when the target app owns the foreground. Never capture or act otherwise. */
+    private fun ensureOnTarget(): Boolean {
+        if (device.currentPackageName == targetPackage) {
+            consecutiveOffTarget = 0
+            return true
+        }
+        consecutiveOffTarget++
+        logSafety("off_target", "foreground=${device.currentPackageName}")
+        pendingTransition = null
+        if (observeMode) return false      // never act in observe mode; just wait
+        if (consecutiveOffTarget >= offTargetLimit) {
+            // Back didn't help -- relaunch target directly instead of poking the foreign app.
+            launchTarget()
+            if (device.currentPackageName != targetPackage) {
+                throw IllegalStateException("Lost the target app (foreground=${device.currentPackageName}); aborting for safety.")
+            }
+            consecutiveOffTarget = 0
+            return true
+        }
+        device.pressBack()
+        device.waitForIdle()
+        Thread.sleep(800)
+        return false
+    }
+
+    private fun isDangerous(el: ElementInfo): Boolean {
+        val hay = listOfNotNull(el.text, el.contentDesc, el.resourceId?.substringAfterLast('/'))
+            .joinToString(" ")
+            .replace('_', ' ')
+        return DANGEROUS_ACTION.containsMatchIn(hay)
+    }
+
+    // ---------- loops ----------
+
+    private fun exploreLoop() {
+        while (budgetLeft()) {
             stepCount++
             device.waitForIdle()
+            if (!ensureOnTarget()) continue
 
             val state = captureState()
             persistState(state)
             flushPendingTransition(toHash = state.hash)
 
-            if (device.currentPackageName != targetPackage) {
-                device.pressBack()
-                device.waitForIdle()
-                Thread.sleep(1000)
-                continue
-            }
-
-            if (state.hash == lastHash) {
-                consecutiveRepeats++
-            } else {
-                consecutiveRepeats = 0
-            }
+            consecutiveRepeats = if (state.hash == lastHash) consecutiveRepeats + 1 else 0
             lastHash = state.hash
 
             if (consecutiveRepeats >= stuckLimit) {
                 pendingTransition = Triple(state.hash, "BACK", "system back button")
-                if (!device.pressBack()) break   // nowhere left to back out to -> done
+                if (!device.pressBack()) break
                 consecutiveRepeats = 0
                 continue
             }
 
-            // Priority 1: fill any not-yet-filled text field (login/OTP/KYC gates) so the
-            // walk doesn't stall in front of a form it can never submit.
+            // Priority 1: fill a not-yet-filled text field with fake data.
             val filled = filledFieldsByScreen.getOrPut(state.hash) { mutableSetOf() }
             val nextField = state.elements.firstOrNull { el ->
-                el.isEditableField && elementKey(el) !in filled
+                el.isEditableField && el.packageName == targetPackage && elementKey(el) !in filled
             }
             if (nextField != null) {
                 filled.add(elementKey(nextField))
-                val value = inferTestValue(nextField)
-                fillTextField(nextField, value)
-                // Filling doesn't usually navigate anywhere, so it isn't logged as a
-                // journey edge -- only real taps/backs are.
+                fillTextField(nextField, inferTestValue(nextField))
                 continue
             }
 
-            // Priority 2: tap the next untried clickable element.
+            // Priority 2: tap the next untried, safe clickable element of the target app.
             val tried = triedElementsByScreen.getOrPut(state.hash) { mutableSetOf() }
-            val nextElement = state.elements.firstOrNull { el ->
-                el.clickable && elementKey(el) !in tried
+            var nextElement: ElementInfo? = null
+            for (el in state.elements) {
+                if (!el.clickable || el.packageName != targetPackage || elementKey(el) in tried) continue
+                if (isDangerous(el)) {
+                    tried.add(elementKey(el))
+                    logSafety("blocked_tap", el.label, state.hash)
+                    continue
+                }
+                nextElement = el
+                break
             }
-
             if (nextElement != null) {
                 tried.add(elementKey(nextElement))
-                pendingTransition = Triple(
-                    state.hash,
-                    elementKey(nextElement),
-                    nextElement.text ?: nextElement.resourceId ?: nextElement.className ?: "unlabeled element"
-                )
+                pendingTransition = Triple(state.hash, elementKey(nextElement), nextElement.label)
                 tapElement(nextElement)
                 continue
             }
 
-            // Priority 3: nothing left to tap or fill -- try scrolling once for more
-            // content (lists/feeds/long forms) before giving up on this screen.
+            // Priority 3: scroll once for more content.
             if (state.hash !in scrolledScreens) {
                 scrolledScreens.add(state.hash)
                 pendingTransition = Triple(state.hash, "SCROLL_DOWN", "scroll down for more content")
@@ -204,53 +277,76 @@ class AppExplorer {
                 continue
             }
 
-            // Priority 4: truly nothing new here; go back one level.
+            // Priority 4: back out.
             pendingTransition = Triple(state.hash, "BACK", "system back button")
             if (!device.pressBack()) break
         }
     }
 
-    /** Dumps the current accessibility tree + derives a stable structural hash. */
+    /** Hands-off: the human navigates; we only capture new target-app screens. */
+    private fun observeLoop() {
+        while (budgetLeft()) {
+            Thread.sleep(1500)
+            device.waitForIdle()
+            if (!ensureOnTarget()) continue
+            val state = captureState()
+            if (state.hash == lastHash) continue
+            stepCount++
+            lastHash?.let { pendingTransition = Triple(it, "MANUAL", "manual navigation") }
+            persistState(state)
+            flushPendingTransition(toHash = state.hash)
+            lastHash = state.hash
+        }
+    }
+
+    /** Launches the target via the shell: Android 11+ package-visibility rules hide other
+     *  apps from this test APK's PackageManager, but the shell user can see and start them. */
+    private fun launchTarget() {
+        val installed = device.executeShellCommand("pm path $targetPackage").trim()
+        if (!installed.startsWith("package:")) {
+            throw IllegalStateException("Target '$targetPackage' is not installed on this device.")
+        }
+        if (device.currentPackageName != targetPackage) {
+            device.executeShellCommand("monkey -p $targetPackage -c android.intent.category.LAUNCHER 1")
+        }
+        device.waitForIdle()
+        Thread.sleep(3000)
+        if (device.currentPackageName != targetPackage) {
+            throw IllegalStateException(
+                "Could not bring '$targetPackage' to the foreground (foreground=${device.currentPackageName})."
+            )
+        }
+    }
+
+    // ---------- capture ----------
+
     private fun captureState(): ScreenState {
-        val treeFile = File(outDir, "tmp_tree_$stepCount.xml")
+        val treeFile = File(outDir, "tmp_tree.xml")
         device.dumpWindowHierarchy(treeFile)
         val treeXml = treeFile.readText()
         treeFile.delete()
 
         val elements = parseElements(treeXml)
-
-        // Structural signature: sorted (resourceId|className|text-presence) tuples.
-        // Deliberately excludes bounds/coordinates and exact screenshot pixels so the
-        // same logical screen produces the same hash across separate scans.
+        // Structural signature over the TARGET app's nodes only, excluding bounds/pixels,
+        // so the same logical screen hashes identically across scans.
         val signature = elements
+            .filter { it.packageName == null || it.packageName == targetPackage }
             .map { "${it.resourceId ?: ""}|${it.className ?: ""}|${it.text?.isNotBlank() ?: false}|${it.clickable}" }
             .sorted()
             .joinToString("\n")
-
-        val hash = sha256(signature)
-        return ScreenState(hash, elements, treeXml)
+        return ScreenState(sha256(signature), elements, treeXml)
     }
 
     private fun persistState(state: ScreenState) {
         val screenDir = File(outDir, state.hash).apply { mkdirs() }
-
-        // Only write once per unique screen (repeat visits don't need re-saving),
-        // but always attempt the screenshot since app content can be dynamic.
         if (state.hash !in visitedHashes) {
             visitedHashes.add(state.hash)
             File(screenDir, "tree.xml").writeText(state.treeXml)
         }
-
-        val screenshotFile = File(screenDir, "screenshot_$stepCount.png")
-        device.takeScreenshot(screenshotFile)
-        val sdcardDir = "/sdcard/knowledge_pack_screenshots"
-        device.executeShellCommand("mkdir -p $sdcardDir")
-        device.executeShellCommand("screencap -p $sdcardDir/${state.hash}.png")
-
-        // Also save to sdcard for easy pulling
-        val sdcardPath = "/sdcard/knowledge_pack_screenshots/${state.hash}_$stepCount.png"
-        device.executeShellCommand("mkdir -p /sdcard/knowledge_pack_screenshots")
-        device.executeShellCommand("cp ${screenshotFile.absolutePath} $sdcardPath")
+        // Last-moment check: never save a screenshot of a foreign app.
+        if (device.currentPackageName == targetPackage) {
+            device.takeScreenshot(File(screenDir, "screenshot_$stepCount.png"))
+        }
     }
 
     private fun tapElement(el: ElementInfo) {
@@ -259,52 +355,62 @@ class AppExplorer {
             el.text != null -> device.findObject(By.text(el.text))
             else -> null
         }
-        obj?.click() ?: run {
-            // Fallback: tap by bounds center if selector lookup failed.
-            device.click(el.bounds.centerX(), el.bounds.centerY())
-        }
+        if (obj != null) obj.click() else device.click(el.bounds.centerX(), el.bounds.centerY())
         device.waitForIdle()
     }
 
-    /** Writes the tap/back that led to [toHash] as one JSONL line, then clears it. */
     private fun flushPendingTransition(toHash: String) {
-        val pending = pendingTransition ?: return
-        val (fromHash, elementKey, elementLabel) = pending
-        val escapedLabel = elementLabel.replace("\"", "\\\"")
-        val line = """{"from_hash":"$fromHash","element_key":"$elementKey","element_label":"$escapedLabel","to_hash":"$toHash"}"""
+        val (fromHash, elementKey, elementLabel) = pendingTransition ?: return
+        val line = """{"from_hash":${json(fromHash)},"element_key":${json(elementKey)},""" +
+            """"element_label":${json(elementLabel)},"to_hash":${json(toHash)}}"""
         transitionsFile.appendText(line + "\n")
         pendingTransition = null
+    }
+
+    private fun logSafety(event: String, detail: String, screen: String? = null) {
+        val line = """{"t":${System.currentTimeMillis()},"event":${json(event)},""" +
+            """"detail":${json(detail)},"screen":${json(screen ?: "")}}"""
+        safetyLogFile.appendText(line + "\n")
+        Log.i(TAG, "[safety] $event $detail")
+    }
+
+    private fun writeRunInfo() {
+        File(outDir, "run_info.json").writeText(
+            """{"target_package":${json(targetPackage)},"mode":${json(if (observeMode) "observe" else "explore")},""" +
+            """"max_steps":$maxSteps,"max_minutes":${maxMillis / 60_000},"started_at":$startedAt}"""
+        )
+    }
+
+    private fun json(s: String): String = buildString {
+        append('"')
+        for (c in s) when (c) {
+            '"' -> append("\\\""); '\\' -> append("\\\\")
+            '\n' -> append("\\n"); '\r' -> append("\\r"); '\t' -> append("\\t")
+            else -> if (c < ' ') append(String.format("\\u%04x", c.code)) else append(c)
+        }
+        append('"')
     }
 
     private fun elementKey(el: ElementInfo): String =
         el.resourceId ?: "${el.className}:${el.text}:${el.bounds}"
 
     private fun sha256(input: String): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(input.toByteArray())
-            .joinToString("") { "%02x".format(it) }
+        MessageDigest.getInstance("SHA-256").digest(input.toByteArray()).joinToString("") { "%02x".format(it) }
 
-    /**
-     * Minimal accessibility-tree XML parser. Extracts each attribute independently
-     * (rather than assuming a fixed attribute order in one combined regex) so it keeps
-     * working regardless of how a given device/OS orders attributes in the dump. Swap
-     * for a proper XML pull-parser (XmlPullParser) if you need attributes beyond these
-     * six — kept simple here so the loop above is easy to read and debug under time
-     * pressure.
-     */
+    // ---------- XML parsing ----------
+
     private fun parseElements(xml: String): List<ElementInfo> {
         val nodeTagRegex = Regex("""<node\b[^>]*>""")
         val boundsRegex = Regex("""\[(\d+),(\d+)\]\[(\d+),(\d+)\]""")
-
         return nodeTagRegex.findAll(xml).mapNotNull { m ->
             val tag = m.value
-            val boundsMatch = boundsRegex.find(attrValue(tag, "bounds") ?: "") ?: return@mapNotNull null
-            val (l, t, r, b) = boundsMatch.destructured
-
+            val (l, t, r, b) = (boundsRegex.find(attrValue(tag, "bounds") ?: "") ?: return@mapNotNull null).destructured
             ElementInfo(
                 resourceId = attrValue(tag, "resource-id")?.ifBlank { null },
-                text = attrValue(tag, "text")?.ifBlank { null },
+                text = attrValue(tag, "text")?.ifBlank { null }?.let(::unescapeXml),
+                contentDesc = attrValue(tag, "content-desc")?.ifBlank { null }?.let(::unescapeXml),
                 className = attrValue(tag, "class")?.ifBlank { null },
+                packageName = attrValue(tag, "package")?.ifBlank { null },
                 clickable = attrValue(tag, "clickable") == "true",
                 focusable = attrValue(tag, "focusable") == "true",
                 isPassword = attrValue(tag, "password") == "true",
@@ -313,24 +419,19 @@ class AppExplorer {
         }.toList()
     }
 
-    /** Pulls a single `name="value"` attribute out of one `<node ...>` opening tag.
-     *  Requires whitespace (or tag start) right before the name, so looking up
-     *  "clickable" doesn't accidentally match inside "long-clickable". */
+    private fun unescapeXml(s: String) = s.replace("&quot;", "\"").replace("&apos;", "'")
+        .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+    /** Requires whitespace before the name so "clickable" doesn't match "long-clickable". */
     private fun attrValue(tag: String, name: String): String? =
         Regex("""(?:^|\s)$name="([^"]*)"""").find(tag)?.groupValues?.get(1)
 
-    // ---------- form filling (login / OTP / KYC gates) ----------
+    // ---------- form filling (fake data only) ----------
 
-    /** Picks a test value for [el] based on its resource-id/text/class, falling back to
-     *  a generic value so unrecognized fields still get *something* rather than being
-     *  skipped and stalling the DFS in front of a form it can't submit. */
     private fun inferTestValue(el: ElementInfo): String {
-        val hintSource = listOfNotNull(el.resourceId, el.text, el.className)
-            .joinToString(" ")
-            .lowercase()
-        testDataByHint.firstOrNull { (hint, _) -> hint in hintSource }?.let { (_, value) -> return value }
-        if (el.isPassword) return "Test@1234"
-        return fallbackTestValue
+        val hint = listOfNotNull(el.resourceId, el.text, el.contentDesc, el.className).joinToString(" ").lowercase()
+        testDataByHint.firstOrNull { (h, _) -> h in hint }?.let { return it.second }
+        return if (el.isPassword) "Test@1234" else fallbackTestValue
     }
 
     private fun fillTextField(el: ElementInfo, value: String) {
@@ -339,27 +440,17 @@ class AppExplorer {
             else -> device.findObject(By.clazz(el.className ?: "android.widget.EditText"))
         }
         try {
-            obj?.let {
-                it.click()
-                it.text = value
-            }
+            obj?.let { it.click(); it.text = value }
         } catch (_: Exception) {
-            // Some fields (custom OTP boxes, read-only spinners styled as EditText) reject
-            // setText -- skip rather than crash the whole exploration run over one field.
+            // Custom OTP boxes / read-only spinners may reject setText -- skip.
         }
         device.waitForIdle()
     }
 
-    // ---------- scrolling for off-screen content ----------
-
     private fun scrollScreenDown() {
-        val width = device.displayWidth
-        val height = device.displayHeight
-        device.swipe(
-            width / 2, (height * 0.8).toInt(),
-            width / 2, (height * 0.2).toInt(),
-            20 // steps -- higher = slower/smoother swipe
-        )
+        val w = device.displayWidth
+        val h = device.displayHeight
+        device.swipe(w / 2, (h * 0.75).toInt(), w / 2, (h * 0.3).toInt(), 20)
         device.waitForIdle()
     }
 }

@@ -46,7 +46,7 @@ def load_screens(perceived_dir: Path) -> dict:
     this step trusts that schema rather than re-deriving it."""
     screens = {}
     for f in perceived_dir.glob("*.json"):
-        data = json.loads(f.read_text())
+        data = json.loads(f.read_text(encoding="utf-8"))
         screen_hash = data.pop("_screen_hash", f.stem)
         screens[screen_hash] = {
             "id": screen_hash,
@@ -150,7 +150,7 @@ def extract_font_hints(raw_dir: Path) -> list[str]:
     Many trees won't have explicit font info — this stays empty rather than guessing."""
     sizes = set()
     for tree_file in raw_dir.glob("*/tree.xml"):
-        text = tree_file.read_text()
+        text = tree_file.read_text(encoding="utf-8")
         for m in re.finditer(r'textSize="([\d.]+)"', text):
             sizes.add(m.group(1))
     return sorted(sizes)
@@ -161,7 +161,7 @@ def rollup_design(screens: dict, raw_dir: Path) -> dict:
     # (load_screens doesn't copy it over), so it's re-pulled directly from source files.
     tone_samples = []
     for f in (raw_dir.parent / "perceived").glob("*.json"):
-        data = json.loads(f.read_text())
+        data = json.loads(f.read_text(encoding="utf-8"))
         if data.get("tone_of_voice_sample"):
             tone_samples.append(data["tone_of_voice_sample"])
 
@@ -211,7 +211,7 @@ def main():
 
     out_file = Path(args.out_file)
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(json.dumps(pack, indent=2))
+    out_file.write_text(json.dumps(pack, indent=2), encoding="utf-8")
 
     size_kb = out_file.stat().st_size / 1024
     print(f"\nWrote {out_file} ({size_kb:.1f} KB)")

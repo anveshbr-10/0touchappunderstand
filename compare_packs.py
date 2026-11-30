@@ -21,7 +21,7 @@ from pathlib import Path
 
 
 def load_screens(pack_path: Path) -> dict:
-    pack = json.loads(pack_path.read_text())
+    pack = json.loads(pack_path.read_text(encoding="utf-8"))
     return {s["id"]: s for s in pack.get("screens", [])}
 
 

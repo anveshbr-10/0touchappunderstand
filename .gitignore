@@ -5,7 +5,8 @@ env/
 __pycache__/
 *.py[cod]
 *.pyo
-*.pydraw_backup.tar
+*.pyd
+*.tar
 # Python tooling
 .pytest_cache/
 .mypy_cache/
@@ -67,3 +68,11 @@ Desktop.ini
 !android/gradlew.bat
 !android/gradle/wrapper/gradle-wrapper.properties
 android/raw_backup.tar
+
+# Device captures may contain personal data -- never commit
+knowledge_pack/
+!knowledge_pack/.gitkeep
+*.apk
+*.ab
+.claude/settings.local.json
+!.env.example
