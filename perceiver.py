@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import re
@@ -33,16 +34,18 @@ OLLAMA_TIMEOUT_S = 900
 
 SYSTEM_PROMPT = """You are analyzing a single screen of an unfamiliar Android app to build a
 structured knowledge pack for an AI agent that will later act on this app on
-a user's behalf. You are given a screenshot and a trimmed accessibility tree.
-Grey boxes and "[REDACTED]" mark content hidden for privacy: describe those
-regions generically (e.g. "text input", "user's account details"), never guess them.
+a user's behalf. You are given a screenshot and a compact list of the screen's elements
+(one per line: [role] "label" (id)). The full element list is already recorded --
+your job is only to UNDERSTAND the screen.
 
 Rules:
-- Base every claim on what is visible in the screenshot or present in the tree.
-  Do not invent elements, labels, or behavior that isn't evidenced.
-- Ignore raw resource-id strings and android class names as user-facing labels --
-  describe elements the way a person looking at the screen would.
-- If a field cannot be determined, use null rather than guessing.
+- Base every claim on what is visible in the screenshot or present in the list.
+  Do not invent labels or behavior that isn't evidenced.
+- "key_actions": 3 to 6 of the most important things a user can do here (tabs, main
+  buttons, menu entries). "label" must be copied exactly from a quoted label in the list.
+- "form_fields": ONLY real text-entry boxes (lines marked [text_field]). Buttons, scores,
+  headlines and list items are NOT form fields. No [text_field] lines -> [].
+- Keep every string short. If something cannot be determined, use null.
 - Respond with ONLY valid JSON matching the schema below. No prose, no markdown
   fences, no commentary before or after.
 
@@ -50,12 +53,8 @@ Return JSON with exactly this shape:
 {
   "purpose": "<one plain-language sentence: what is this screen for>",
   "screen_type": "<one of: login, form, list, detail, dashboard, confirmation, error, onboarding, settings, other>",
-  "elements": [
-    {
-      "label": "<visible text or plain description if no text>",
-      "role": "<one of: button, text_field, checkbox, toggle, dropdown, tab, link, image, static_text, other>",
-      "action": "<what happens on interaction, or null if purely informational>"
-    }
+  "key_actions": [
+    {"label": "<exact label from the list>", "action": "<what happens when used, <= 10 words>"}
   ],
   "form_fields": [
     {
@@ -81,12 +80,162 @@ def load_dotenv(path: Path = Path(".env")) -> None:
         os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
-def trim_tree(tree_xml: str) -> str:
+MAX_TREE_LINES = 80
+
+_ROLE_BY_CLASS = [
+    ("EditText", "text_field"), ("CheckBox", "checkbox"), ("Switch", "toggle"),
+    ("ToggleButton", "toggle"), ("Spinner", "dropdown"), ("ImageButton", "button"),
+    ("Button", "button"), ("TabWidget", "tab"), ("ImageView", "image"), ("TextView", "text"),
+]
+
+
+def _attr(tag: str, name: str) -> str:
+    m = re.search(rf'(?:^|\s){re.escape(name)}="([^"]*)"', tag)
+    return m.group(1) if m else ""
+
+
+def _role(a: dict) -> str:
+    cls = a.get("class", "")
+    rid = a.get("resource-id", "").lower()
+    clickable = a.get("clickable") == "true"
+    if "tab" in rid and clickable and "EditText" not in cls:
+        return "tab"
+    for key, role in _ROLE_BY_CLASS:
+        if key in cls:
+            return role
+    return "clickable" if clickable else "view"
+
+
+_GENERIC_LABELS = {"image", "icon", "button", "imageview", "img", "view", "null"}
+
+
+def _own_label(a: dict) -> str:
+    label = " ".join(html.unescape(a.get("text") or a.get("content-desc") or "").split())
+    return "" if label.lower() in _GENERIC_LABELS else label
+
+
+def _child_label(el, limit: int = 2) -> str:
+    """Text of the first descendants -- Android often puts the label of a clickable
+    container in a child TextView rather than on the container itself."""
+    parts = []
+    for d in el.iter("node"):
+        if d is el:
+            continue
+        t = _own_label(d.attrib)
+        if t and t not in parts:
+            parts.append(t)
+            if len(parts) >= limit:
+                break
+    return " · ".join(parts)
+
+
+def _iter_attrs(tree_xml: str):
+    """(attrs, child_label) per node, using the real hierarchy; regex fallback if the XML
+    is malformed (then child labels are unavailable)."""
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(re.sub(r"^\s*<\?xml[^>]*\?>", "", tree_xml))
+        for el in root.iter("node"):
+            yield el.attrib, (_child_label(el) if el.attrib.get("clickable") == "true" else "")
+    except ET.ParseError:
+        for tag in re.findall(r"<node\b[^>]*>", tree_xml):
+            attrs = {k: html.unescape(v) for k, v in re.findall(r'([\w:-]+)="([^"]*)"', tag)}
+            yield attrs, ""
+
+
+def _nodes(tree_xml: str, target: str = ""):
+    """Yields (role, label, resource_id_tail, clickable) for meaningful target-app nodes,
+    de-duplicated case-insensitively (tabs often repeat their label in an inner TextView)."""
+    seen = set()
+    for a, child_label in _iter_attrs(tree_xml):
+        pkg = a.get("package", "")
+        if target and pkg and pkg != target:
+            continue
+        clickable = a.get("clickable") == "true"
+        label = _own_label(a) or (child_label if clickable else "")
+        role = _role(a)
+        if not label and not clickable and role != "text_field":
+            continue
+        if clickable and role in ("text", "view", "image", "clickable"):
+            role = "button"
+        rid = a.get("resource-id", "").split("/")[-1]
+        key = (label.lower(), role if not label else "")
+        if label and key in seen:
+            continue
+        seen.add(key)
+        yield role, label, rid, clickable
+
+
+def compact_tree(tree_xml: str, target: str = "") -> str:
+    """One short line per meaningful node, e.g. `[button] "Matches" (id: tab_matches)`.
+    ~70x fewer tokens than raw XML, which is what makes local inference fast."""
+    lines = []
+    for role, label, rid, _ in _nodes(tree_xml, target):
+        lines.append(f"[{role}]" + (f' "{label[:60]}"' if label else "") + (f" (id: {rid})" if rid else ""))
+        if len(lines) >= MAX_TREE_LINES:
+            lines.append("... (truncated)")
+            break
+    return "\n".join(lines)
+
+
+_SCHEMA_ROLE = {"text": "static_text", "clickable": "button", "view": "other"}
+MAX_ELEMENTS = 30
+
+
+def tree_elements(tree_xml: str, target: str = "") -> list[dict]:
+    """Interactive elements straight from the accessibility tree: exact, never invented."""
+    out = []
+    for role, label, rid, clickable in _nodes(tree_xml, target):
+        interactive = clickable or role in ("text_field", "checkbox", "toggle", "dropdown", "tab")
+        if not interactive:
+            continue
+        name = label or rid.replace("_", " ").strip()
+        if not name:
+            continue
+        out.append({"label": name[:80], "role": _SCHEMA_ROLE.get(role, role), "action": None})
+        if len(out) >= MAX_ELEMENTS:
+            break
+    return out
+
+
+def editable_count(tree_xml: str, target: str = "") -> int:
+    return sum(
+        1 for tag in re.findall(r"<node\b[^>]*>", tree_xml)
+        if "EditText" in _attr(tag, "class") and (not target or _attr(tag, "package") in ("", target))
+    )
+
+
+def sanitize(result: dict, tree_xml: str, target: str) -> dict:
+    """Hard checks the model can't talk its way around."""
+    n_inputs = editable_count(tree_xml, target)
+    fields = result.get("form_fields") or []
+    result["form_fields"] = fields[:n_inputs] if isinstance(fields, list) else []
+
+    # Elements come from the tree; the model only contributes what key actions DO.
+    elements = tree_elements(tree_xml, target)
+    def norm(x) -> str:
+        return " ".join(html.unescape(str(x)).lower().split())
+
     kept = []
-    for node in re.findall(r"<node[^>]*/?>", tree_xml):
-        if 'resource-id=""' not in node or 'text=""' not in node or 'clickable="true"' in node:
-            kept.append(node.strip())
-    return "\n".join(kept)
+    for ka in result.get("key_actions") or []:
+        if not (isinstance(ka, dict) and ka.get("label") and ka.get("action")):
+            continue
+        want = norm(ka["label"])
+        if len(want) < 2 or "redacted" in want:
+            continue
+        # Exact match first, then containment either way (models often trim/extend labels).
+        match = next((e for e in elements if norm(e["label"]) == want), None) or next(
+            (e for e in elements if len(want) >= 3 and (want in norm(e["label"]) or norm(e["label"]) in want)),
+            None)
+        if match is not None and match["action"] is None:
+            match["action"] = str(ka["action"]).strip()
+            kept.append({"label": match["label"], "action": match["action"]})
+    # Important actions first, so the report/viewer lead with what matters.
+    elements.sort(key=lambda el: el["action"] is None)
+    result["elements"] = elements
+    result["key_actions"] = kept
+    result["_editable_fields_in_tree"] = n_inputs
+    return result
 
 
 def find_screenshot(screen_dir: Path, screenshots_dir: Path | None) -> Path | None:
@@ -122,11 +271,11 @@ def call_ollama(image_path: Path, trimmed_tree: str) -> dict:
         "model": os.environ.get("OLLAMA_MODEL", "qwen2.5vl:3b"),
         "stream": False,
         "format": "json",
-        "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": 2048, "repeat_penalty": 1.1},
+        "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": 500, "repeat_penalty": 1.15},
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user",
-             "content": f"ACCESSIBILITY TREE (trimmed):\n{trimmed_tree[:12000]}\n\nReturn the JSON now.",
+             "content": f"SCREEN ELEMENTS (compact accessibility tree):\n{trimmed_tree[:6000]}\n\nReturn the JSON now.",
              "images": [base64.b64encode(buf.getvalue()).decode("ascii")]},
         ],
     }
@@ -142,8 +291,14 @@ def call_ollama(image_path: Path, trimmed_tree: str) -> dict:
     return json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip()))
 
 
+REDACTION_NOTE = """
+Grey boxes and "[REDACTED]" mark content hidden for privacy: describe those regions
+generically (e.g. "user's account details"), never guess them, and never use
+"[REDACTED]" as a label."""
+
+
 def call_gemini(model, image_path: Path, trimmed_tree: str) -> dict:
-    prompt = SYSTEM_PROMPT + f"\n\nACCESSIBILITY TREE (trimmed, redacted):\n{trimmed_tree}\n\nReturn the JSON now."
+    prompt = SYSTEM_PROMPT + REDACTION_NOTE + f"\n\nSCREEN ELEMENTS (compact accessibility tree, redacted):\n{trimmed_tree}\n\nReturn the JSON now."
     response = model.generate_content([
         {"mime_type": "image/png", "data": image_path.read_bytes()},
         prompt,
@@ -236,14 +391,16 @@ def main():
         started = time.time()
         try:
             if local:   # local model may see the original; it never leaves the laptop
+                compact = compact_tree(tree_xml, target)
                 try:
-                    result = call_ollama(shot, trim_tree(tree_xml))
+                    result = call_ollama(shot, compact)
                 except (json.JSONDecodeError, RuntimeError) as e:
                     # Small models sometimes cut JSON short or loop ("token repeat limit"); retry once.
                     print(f"    model output unusable ({type(e).__name__}), retrying {h[:12]}")
-                    result = call_ollama(shot, trim_tree(tree_xml))
+                    result = call_ollama(shot, compact)
             else:
-                result = call_with_retry(model, red_img, trim_tree(red_tree))
+                result = call_with_retry(model, red_img, compact_tree(red_tree, target))
+            result = sanitize(result, tree_xml, target)
         except Exception as e:  # noqa: BLE001
             print(f"  [fail] {h[:12]}: {type(e).__name__}: {str(e)[:200]}")
             failed += 1

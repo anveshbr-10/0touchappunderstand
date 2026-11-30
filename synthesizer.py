@@ -33,8 +33,8 @@ from pathlib import Path
 from PIL import Image
 from sklearn.cluster import KMeans
 
-MAX_JOURNEY_DEPTH = 6
-MAX_JOURNEYS = 10
+MAX_JOURNEY_DEPTH = 8
+MAX_JOURNEYS = 25
 COLOR_SAMPLE_SCREENS = 12   # cap how many screenshots we run k-means on
 COLOR_CLUSTERS = 6
 
@@ -73,48 +73,91 @@ def load_transitions(raw_dir: Path) -> list[dict]:
     return transitions
 
 
-def build_journeys(transitions: list[dict], screens: dict) -> list[dict]:
-    if not transitions:
-        return []
-
-    edges = defaultdict(list)  # from_hash -> [(element_label, to_hash)]
-    has_incoming = set()
+def build_navigation(transitions: list[dict], screens: dict) -> dict:
+    """Distinct forward edges between known screens: {(from, to): {"via": label, "count": n}}.
+    BACK presses and self-loops are dropped; first-seen order is preserved."""
+    edges: dict = {}
     for t in transitions:
-        if t["element_key"] == "BACK":
-            continue  # backing out isn't a forward journey step
-        edges[t["from_hash"]].append((t["element_label"], t["to_hash"]))
-        has_incoming.add(t["to_hash"])
+        f, to = t.get("from_hash"), t.get("to_hash")
+        if t.get("element_key") == "BACK" or not f or not to or f == to:
+            continue
+        if f not in screens or to not in screens:
+            continue
+        e = edges.setdefault((f, to), {"via": t.get("element_label") or "", "count": 0})
+        e["count"] += 1
+    return edges
 
-    entry_points = [h for h in edges if h not in has_incoming] or list(edges.keys())[:1]
+
+def _short(purpose: str | None, fallback: str) -> str:
+    text = (purpose or fallback).strip().rstrip(".")
+    if text.lower().startswith("to "):
+        text = text[3:]
+    # Drop only a lone leading "Displaying/Viewing ..." verb; keep "View and manage ..." intact.
+    for prefix in ("Displaying ", "Displays ", "Viewing ", "Shows ", "Showing "):
+        if text.startswith(prefix) and not text[len(prefix):].lower().startswith("and "):
+            text = text[len(prefix):]
+            break
+    return (text[:1].upper() + text[1:])[:60]
+
+
+def build_journeys(edges: dict, screens: dict, first_screen: str | None) -> list[dict]:
+    """Shortest route from the entry screen to every reachable screen (BFS tree), reported
+    as one journey per leaf so each screen appears on exactly one named path. Screens not
+    reachable from the entry get their own BFS from the earliest unvisited source."""
+    adj = defaultdict(list)
+    for (f, to) in edges:
+        adj[f].append(to)
+
+    starts = [first_screen] if first_screen in adj else []
+    starts += [f for (f, _) in edges if f not in starts]
+    parent: dict = {}
+    roots = []
+    for s in starts:
+        if s in parent:
+            continue
+        parent[s] = None
+        roots.append(s)
+        queue = [s]
+        while queue:
+            cur = queue.pop(0)
+            for nxt in adj[cur]:
+                if nxt not in parent:
+                    parent[nxt] = cur
+                    queue.append(nxt)
+
+    children = defaultdict(list)
+    for node, par in parent.items():
+        if par is not None:
+            children[par].append(node)
+    leaves = [n for n in parent if not children[n] and parent[n] is not None]
 
     journeys = []
-    for start in entry_points[:MAX_JOURNEYS]:
-        path_screens = [start]
-        path_labels = []
-        current = start
-        visited_in_path = {start}
+    for leaf in leaves:
+        path = [leaf]
+        while parent[path[-1]] is not None:
+            path.append(parent[path[-1]])
+        path.reverse()
+        # Long routes are split into readable, overlapping segments (end of one = start of
+        # the next) so every screen stays covered instead of being cut off.
+        step = MAX_JOURNEY_DEPTH
+        for i in range(0, max(1, len(path) - 1), step):
+            seg = path[i: i + step + 1]
+            if len(seg) < 2:
+                continue
+            via = [edges[(a, b)]["via"] for a, b in zip(seg, seg[1:])]
+            start_name = _short(screens[seg[0]].get("purpose"), seg[0][:8])
+            end_name = _short(screens[seg[-1]].get("purpose"), seg[-1][:8])
+            journeys.append({"name": f"{start_name} → {end_name}", "steps": seg, "via": via})
 
-        for _ in range(MAX_JOURNEY_DEPTH):
-            options = edges.get(current)
-            if not options:
-                break
-            label, nxt = options[0]  # first-discovered edge; good enough for a named path
-            if nxt in visited_in_path:
-                break  # avoid loops
-            path_labels.append(label)
-            path_screens.append(nxt)
-            visited_in_path.add(nxt)
-            current = nxt
-
-        if len(path_screens) > 1:
-            name_hint = screens.get(start, {}).get("purpose", start)
-            journeys.append({
-                "name": f"From: {name_hint}",
-                "steps": path_screens,
-                "via": path_labels,
-            })
-
-    return journeys
+    # Dedupe segments shared by several leaves (same prefix route).
+    unique, seen = [], set()
+    for j in journeys:
+        key = tuple(j["steps"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(j)
+    unique.sort(key=lambda j: -len(j["steps"]))
+    return unique[:MAX_JOURNEYS]
 
 
 # ---------- design rollup ----------
@@ -132,7 +175,7 @@ def extract_colors(screenshots: list[Path]) -> list[str]:
     pixels = []
     for path in screenshots:
         img = Image.open(path).convert("RGB").resize((50, 50))  # downsample for speed
-        pixels.extend(list(img.getdata()))
+        pixels.extend(list(img.get_flattened_data() if hasattr(img, "get_flattened_data") else img.getdata()))
 
     if len(pixels) < COLOR_CLUSTERS:
         return []
@@ -196,8 +239,12 @@ def main():
     print(f"Loaded {len(screens)} screens.")
 
     transitions = load_transitions(raw_dir)
-    journeys = build_journeys(transitions, screens)
-    print(f"Built {len(journeys)} journeys from {len(transitions)} transitions.")
+    edges = build_navigation(transitions, screens)
+    first = next((t["from_hash"] for t in transitions if t.get("from_hash") in screens), None)
+    journeys = build_journeys(edges, screens, first)
+    reached = {h for j in journeys for h in j["steps"]}
+    print(f"Built {len(journeys)} journeys covering {len(reached)}/{len(screens)} screens "
+          f"from {len(transitions)} transitions ({len(edges)} distinct links).")
 
     design = rollup_design(screens, raw_dir)
     print(f"Design rollup: {len(design['colors'])} colors, "
@@ -206,6 +253,9 @@ def main():
     pack = {
         "screens": list(screens.values()),
         "journeys": journeys,
+        # Full screen-to-screen map, so an agent can route between any two screens.
+        "navigation": [{"from": f, "to": to, "via": e["via"], "count": e["count"]}
+                       for (f, to), e in edges.items()],
         "design": design,
     }
 

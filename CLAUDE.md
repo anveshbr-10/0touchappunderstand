@@ -57,12 +57,16 @@ or sent anywhere.** Full protocol: [SAFETY.md](SAFETY.md). Non-negotiable rules:
   Never write device dumps through PowerShell `>`.
 
 ## Known gaps (backlog -- confirm priorities with the owner)
+- Quality pass done 2026-11-30 on Cricbuzz run `knowledge_pack/runs/20261130-204416` (44 screens):
+  elements now come from the tree (perceiver.tree_elements), model only gives purpose/type/key_actions;
+  form_fields capped by real EditText count; journeys = BFS shortest paths + `navigation[]` edges;
+  viewer uses JPEG previews (16 MB -> 2.7 MB). Older outputs kept in that run's `_previous_v1/`.
+- Remaining: model sometimes mislabels purpose; key_actions sparse; observe mode can't name tapped
+  element ("manual navigation"); transition frames become near-empty screens (could be filtered).
+- Explore (automatic) mode not yet run on the real phone (Samsung SM-E146B, Android 15).
 - Gemini (opt-in) uses deprecated `google.generativeai`; migrate to `google-genai` only if still wanted.
 - adb is NOT on PATH: it lives in %LOCALAPPDATA%/Android/Sdk/platform-tools; run_pipeline.find_adb() handles it.
-- synthesizer/report/viewer/rebuild_test not yet reviewed; synthesizer reads trees as UTF-8 only.
-- No tests yet: add unit tests (privacy redaction, synthesizer, hashing) using fixture data.
-- Explorer not yet run on a device since the rewrite (compiles cleanly).
-- README still documents the old flow.
+- No unit tests yet (privacy, perceiver.sanitize/tree_elements, synthesizer.build_journeys).
 
 ## Working agreements
 - Ask before anything hardware/cloud/destructive; otherwise proceed with sensible defaults.

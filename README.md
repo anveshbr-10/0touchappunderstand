@@ -164,12 +164,17 @@ CLAUDE.md                           Project context and rules for AI coding sess
 
 ---
 
+## How screens are understood
+
+- **Elements come from the accessibility tree, not the model.** Every button, tab and input is read directly from the app's UI structure, including labels inside clickable containers, so they are exact and never invented.
+- **The vision model only adds understanding:** the screen's `purpose`, `screen_type`, what the main actions do (`key_actions`), form fields and tone of voice. It gets a compact element list (about 70× smaller than raw XML), which keeps local inference at about 20–25 s per screen on a Radeon 680M.
+- **Hard checks:** `form_fields` can never exceed the number of real text inputs on the screen.
+- **Navigation:** `navigation[]` lists every distinct screen-to-screen link. `journeys[]` gives the shortest route from the start screen to every screen, split into readable segments.
+
 ## Known limitations
 
-Found in a first real test on Cricbuzz (44 screens):
-- **The small local model invents form fields** on screens that have none. A stricter prompt and checking fields against the accessibility tree are planned.
-- **Journey reconstruction is weak:** it built only 1 journey from 63 transitions.
-- **Busy screens are slower** with the local model: about 50 s each, compared with about 12 s for simple screens.
-- **`viewer.html` can be large** (about 15 MB for 44 screens), because screenshots are embedded at full size.
+- **In watch-only mode, journeys can't name the button you tapped** (they show "manual navigation"). Automatic explore mode records the exact element for each move.
+- **The small local model still gets some purposes wrong** (for example, a player profile described as a scorecard), and fills in `key_actions` for only some screens.
 - **Explore mode is a simple depth-first search;** big apps may not be fully covered within the step limit, and it stops at real login walls (it only types fake data).
+- **Transition frames** (captured mid-animation) can appear as near-empty screens.
 - **The design palette is a best-effort sample,** and dark-mode detection needs two capture passes.

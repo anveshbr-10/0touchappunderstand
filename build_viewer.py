@@ -25,14 +25,7 @@ import json
 from pathlib import Path
 
 
-def embed_image(path_str) -> str:
-    if not path_str:
-        return ""
-    p = Path(path_str)
-    if not p.exists():
-        return ""
-    data = base64.b64encode(p.read_bytes()).decode("ascii")
-    return f"data:image/png;base64,{data}"
+from img_utils import preview_data_uri as embed_image  # downscaled JPEG, keeps the HTML small
 
 
 def esc(v) -> str:

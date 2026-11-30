@@ -29,12 +29,8 @@ def esc(v) -> str:
 
 
 def embed_image(path_str):
-    if not path_str:
-        return None
-    p = Path(path_str)
-    if not p.exists():
-        return None
-    return f"data:image/png;base64,{base64.b64encode(p.read_bytes()).decode('ascii')}"
+    from img_utils import preview_data_uri  # downscaled JPEG, keeps the HTML small
+    return preview_data_uri(path_str) or None
 
 
 ROLE_RENDERERS = {
